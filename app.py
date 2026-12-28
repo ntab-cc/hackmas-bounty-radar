@@ -52,8 +52,25 @@ CONTESTS = [
 
 SKILL_KEYWORDS = ["python", "ai", "agent", "llm", "javascript", "typescript",
                   "automation", "bot", "api", "web", "machine learning"]
-MONEY_RE = re.compile(r"(\$|USD|USDT|USDC)\s?([\d,]+(?:\.\d+)?)\s?([kK])?|([\d,]+)\s?(USD|USDT|USDC|dollars)")
+MONEY_RE = re.compile(
+    r"(?:\$|USD|USDT|USDC)\s?([\d,]+(?:\.\d+)?)\s?([kK])?|([\d,]+(?:\.\d+)?)\s?([kK])?\s?(?:USD|USDT|USDC|dollars)",
+    re.IGNORECASE
+)
 DATE_RE = re.compile(r"(202[6-9])[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])")
+MONTHS = {
+    'jan': 1, 'january': 1, 'feb': 2, 'february': 2, 'mar': 3, 'march': 3,
+    'apr': 4, 'april': 4, 'may': 5, 'jun': 6, 'june': 6,
+    'jul': 7, 'july': 7, 'aug': 8, 'august': 8, 'sep': 9, 'september': 9,
+    'oct': 10, 'october': 10, 'nov': 11, 'november': 11, 'dec': 12, 'december': 12
+}
+MONTH_DATE_RE = re.compile(
+    r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(?:\d{1,2}\s*[\u2013\u2014-]\s*)?(\d{1,2})(?:st|nd|rd|th)?,?\s+(202[6-9])",
+    re.IGNORECASE
+)
+DEADLINE_KEYWORD_RE = re.compile(
+    r"(?:deadline|due|ends?|until|closes?|by)\s*[:\-]?\s*(?:[a-z]+\s+)?((?:202[6-9][-/]\d{1,2}[-/]\d{1,2})|(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(?:\d{1,2}\s*[\u2013\u2014-]\s*)?\d{1,2}(?:st|nd|rd|th)?,?\s+202[6-9]))",
+    re.IGNORECASE
+)
 
 _cache = {"at": 0.0, "data": None}
 _lock = threading.Lock()
@@ -106,32 +123,70 @@ def gh_post(base, path, payload, timeout=25):
 
 # ---------------------------------------------------------------- scoring --
 
-def money_amount(text):
+def _parse_date_match(match_str):
+    m = DATE_RE.search(match_str)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    m2 = MONTH_DATE_RE.search(match_str)
+    if m2:
+        month_str = m2.group(1).lower()
+        if month_str in MONTHS:
+            try:
+                return datetime(int(m2.group(3)), MONTHS[month_str], int(m2.group(2)), tzinfo=timezone.utc)
+            except ValueError:
+                pass
+    return None
+
+
+def _extract_money(text):
     best = 0.0
     for m in MONEY_RE.finditer(text or ""):
-        raw = m.group(2) or m.group(4) or "0"
+        raw = m.group(1) or m.group(3) or "0"
+        multiplier = m.group(2) or m.group(4)
         try:
             val = float(raw.replace(",", ""))
         except ValueError:
             continue
-        if m.group(3):
+        if multiplier and multiplier.lower() == 'k':
             val *= 1000
         best = max(best, val)
     return best
 
 
+def money_amount(title, body=""):
+    title_amt = _extract_money(title)
+    if title_amt > 0:
+        return title_amt
+    return _extract_money(body)
+
+
 def parse_deadline(text):
+    if not text:
+        return None
     now = datetime.now(timezone.utc)
+
+    km = DEADLINE_KEYWORD_RE.search(text)
+    if km:
+        dt = _parse_date_match(km.group(1))
+        if dt and dt >= now:
+            return dt
+
     candidates = []
-    for m in DATE_RE.finditer(text or ""):
-        try:
-            dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                          tzinfo=timezone.utc)
-        except ValueError:
-            continue
-        if dt > now:
+    for m in DATE_RE.finditer(text):
+        dt = _parse_date_match(m.group(0))
+        if dt and dt >= now:
             candidates.append(dt)
-    return min(candidates) if candidates else None
+    for m in MONTH_DATE_RE.finditer(text):
+        dt = _parse_date_match(m.group(0))
+        if dt and dt >= now:
+            candidates.append(dt)
+
+    if not candidates:
+        return None
+    return max(candidates)
 
 
 def score_issue(issue):
@@ -148,20 +203,21 @@ def score_issue(issue):
     if any(w in text for w in ("prize", "reward", "paid", "奖金", "悬赏")):
         score += 8; reasons.append("prize/reward wording +8")
 
-    amount = money_amount(title + " " + body)
+    amount = money_amount(title, body)
     if amount:
         pts = 25 if amount >= 1000 else 18 if amount >= 200 else 12 if amount >= 50 else 6
         score += pts; reasons.append(f"money clue ~${amount:,.0f} +{pts}")
 
-    deadline = parse_deadline(body)
+    deadline = parse_deadline(title + "\n" + body)
     if deadline:
-        days = (deadline - datetime.now(timezone.utc)).days
-        if days <= 3:
-            score += 4; reasons.append(f"deadline in {days}d (urgent) +4")
-        elif days <= 30:
-            score += 12; reasons.append(f"deadline in {days}d +12")
-        elif days <= 90:
-            score += 7; reasons.append(f"deadline in {days}d +7")
+        days = (deadline.date() - datetime.now(timezone.utc).date()).days
+        if days >= 0:
+            if days <= 3:
+                score += 4; reasons.append(f"deadline in {days}d (urgent) +4")
+            elif days <= 30:
+                score += 12; reasons.append(f"deadline in {days}d +12")
+            elif days <= 90:
+                score += 7; reasons.append(f"deadline in {days}d +7")
 
     hits = [k for k in SKILL_KEYWORDS if k in text]
     if hits:
